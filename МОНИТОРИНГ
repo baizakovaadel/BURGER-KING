@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+import requests
+from bs4 import BeautifulSoup
+import feedparser
+from datetime import datetime
+import hashlib
+import json
+import os
+import logging
+import sys
+
+# Настройка логирования
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
+
+# ========== НАСТРОЙКИ (ИЗМЕНИТЕ ЗДЕСЬ) ==========
+# --- Telegram ---
+TELEGRAM_BOT_TOKEN = "ВАШ_ТОКЕН_БОТА"  # Токен бота от @BotFather
+TELEGRAM_CHAT_ID = "ID_ЧАТА_ИЛИ_КАНАЛА"  # ID вашего канала или чата
+
+# --- Источники ---
+# Для RSS: укажите URL и название. Если URL пустой, он будет пропущен.
+SOURCES = {
+    # RSS-ленты (используем feedparser)
+    'tengrinews': {
+        'type': 'rss',
+        'url': 'https://tengrinews.kz/rss/'  # Ссылка на RSS-ленту
+    },
+    'nurkz': {
+        'type': 'rss',
+        'url': 'https://nur.kz/rss/'  # Ссылка на RSS-ленту
+    },
+    'zakon': {
+        'type': 'rss',
+        'url': 'https://www.zakon.kz/rss.xml'  # Ссылка на RSS-ленту
+    },
+    'informburo': {
+        'type': 'rss',
+        'url': 'https://informburo.kz/rss'  # Ссылка на RSS-ленту
+    },
+    'kursiv': {
+        'type': 'rss',
+        'url': 'https://kz.kursiv.media/feed/'  # Ссылка на RSS-ленту
+    },
+    'forbes': {
+        'type': 'rss',
+        'url': 'https://forbes.kz/rss/'  # Ссылка на RSS-ленту
+    },
+    'ulysmedia': {
+        'type': 'rss',
+        'url': 'https://ulysmedia.kz/rss/'  # Ссылка на RSS-ленту
+    },
+    'orda': {
+        'type': 'rss',
+        'url': 'https://orda.kz/rss/'  # Ссылка на RSS-ленту
+    },
+}
+
+# Количество постов, которое нужно отправить из каждого источника
+POSTS_PER_SOURCE = 2
+
+# Файл для хранения хэшей уже отправленных новостей (чтобы не дублировать)
+HISTORY_FILE = 'sent_news.json'
+# ==============================================
+
+
+def load_history():
+    """Загружает хэши уже отправленных новостей."""
+    if os.path.exists(HISTORY_FILE):
+        try:
+            with open(HISTORY_FILE, 'r', encoding='utf-8') as f:
+                return set(json.load(f))
+        except:
+            return set()
+    return set()
+
+
+def save_history(history_set):
+    """Сохраняет хэши отправленных новостей."""
+    with open(HISTORY_FILE, 'w', encoding='utf-8') as f:
+        json.dump(list(history_set), f)
+
+
+def get_news_from_rss(url, limit=5):
+    """
+    Парсит RSS-ленту и возвращает список словарей с новостями.
+    Каждый словарь содержит 'title', 'link', 'summary' и 'published'.
+    """
+    news_items = []
+    try:
+        feed = feedparser.parse(url)
+        if feed.bozo:  # Если есть ошибки парсинга
+            logger.warning(f"Возможные проблемы с парсингом RSS {url}: {feed.bozo_exception}")
+        
+        for entry in feed.entries[:limit]:
+            # Получаем заголовок
+            title = entry.get('title', 'Без заголовка')
+            # Ссылка на новость
+            link = entry.get('link', '#')
+            # Краткое описание
+            summary = entry.get('summary', '')
+            # Очищаем summary от HTML-тегов
+            if summary:
+                summary = BeautifulSoup(summary, 'html.parser').get_text()
+            # Дата публикации (если есть)
+            published = entry.get('published', '')
+            
+            news_items.append({
+                'title': title,
+                'link': link,
+                'summary': summary[:200] + '...' if len(summary) > 200 else summary,
+                'published': published
+            })
+    except Exception as e:
+        logger.error(f"Ошибка при парсинге RSS {url}: {e}")
+    
+    return news_items
+
+
+def format_news_message(source_name, news_list):
+    """
+    Форматирует список новостей из одного источника в текст сообщения.
+    """
+    if not news_list:
+        return None
+    
+    # Получаем "человеческое" название источника
+    source_names = {
+        'tengrinews': '🔹 Tengrinews.kz',
+        'nurkz': '🔹 NUR.KZ',
+        'zakon': '🔹 Zakon.kz',
+        'informburo': '🔹 Informburo.kz',
+        'kursiv': '🔹 Kursiv Media',
+        'forbes': '🔹 Forbes.kz',
+        'ulysmedia': '🔹 Ulysmedia.kz',
+        'orda': '🔹 Orda.kz',
+    }
+    source_title = source_names.get(source_name, f"🔹 {source_name}")
+    
+    message = f"{source_title}\n"
+    message += f"{'─' * 30}\n"
+    
+    for idx, news in enumerate(news_list, 1):
+        message += f"\n{idx}. <b>{news['title']}</b>\n"
+        if news['summary']:
+            message += f"   {news['summary']}\n"
+        message += f"   <a href='{news['link']}'>Читать далее</a>\n"
+    
+    return message
+
+
+def send_telegram_message(message):
+    """Отправляет сообщение в Telegram."""
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    payload = {
+        'chat_id': TELEGRAM_CHAT_ID,
+        'text': message,
+        'parse_mode': 'HTML',
+        'disable_web_page_preview': True
+    }
+    try:
+        response = requests.post(url, data=payload)
+        response.raise_for_status()
+        logger.info("Сообщение успешно отправлено в Telegram")
+        return True
+    except Exception as e:
+        logger.error(f"Ошибка при отправке сообщения в Telegram: {e}")
+        return False
+
+
+def get_news_hash(news_item):
+    """Создает уникальный хэш для новости на основе заголовка и ссылки."""
+    content = f"{news_item['title']}{news_item['link']}"
+    return hashlib.md5(content.encode('utf-8')).hexdigest()
+
+
+def main():
+    """Основная функция мониторинга и отправки новостей."""
+    logger.info("Запуск мониторинга новостей...")
+    
+    # Загружаем историю отправленных новостей
+    sent_hashes = load_history()
+    
+    messages_to_send = []
+    total_news_sent = 0
+    
+    for source_name, source_info in SOURCES.items():
+        logger.info(f"Обработка источника: {source_name}")
+        news_items = []
+        
+        if source_info['type'] == 'rss' and source_info['url']:
+            # Получаем новости из RSS
+            news_items = get_news_from_rss(source_info['url'], POSTS_PER_SOURCE + 2)
+        else:
+            logger.warning(f"Неизвестный тип источника или отсутствует URL для {source_name}")
+            continue
+        
+        # Фильтруем новости, которые еще не отправляли
+        new_news = []
+        for item in news_items:
+            news_hash = get_news_hash(item)
+            if news_hash not in sent_hashes:
+                new_news.append(item)
+                sent_hashes.add(news_hash)
+                total_news_sent += 1
+                # Ограничиваем количество отправляемых новостей из источника
+                if len(new_news) >= POSTS_PER_SOURCE:
+                    break
+        
+        if new_news:
+            # Форматируем сообщение для этого источника
+            msg = format_news_message(source_name, new_news)
+            if msg:
+                messages_to_send.append(msg)
+    
+    # Отправляем все сообщения в Telegram
+    if messages_to_send:
+        for msg in messages_to_send:
+            send_telegram_message(msg)
+        
+        # Сохраняем обновленную историю
+        save_history(sent_hashes)
+        logger.info(f"Мониторинг завершен. Отправлено новостей: {total_news_sent}")
+    else:
+        logger.info("Новых новостей не найдено.")
+
+
+if __name__ == "__main__":
+    main()
